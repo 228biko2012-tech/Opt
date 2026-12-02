@@ -119,6 +119,10 @@ jobs:
 
           import net.fabricmc.api.ClientModInitializer;
           import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.minecraft.entity.Entity;
+          import net.minecraft.entity.ItemEntity;
+          import net.minecraft.entity.mob.ZombieEntity;
           import net.fabricmc.fabric.api.client.message.v1.ClientSendMessageEvents;
           import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
           import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
@@ -173,6 +177,16 @@ jobs:
                   OPTS.put("tilt", GameOptions::getDamageTiltStrength);
                   OPTS.put("autosave", GameOptions::getShowAutosaveIndicator);
                   OPTS.put("lightning", GameOptions::getHideLightningFlashes);
+                  // «Снижать FPS при бездействии» (30 FPS после минуты без ввода) — это тоже ограничитель
+                  OPTS.put("idle", o -> reflectOpt(o, "getInactivityFpsLimit"));
+              }
+
+              private static SimpleOption<?> reflectOpt(GameOptions o, String method) {
+                  try {
+                      return (SimpleOption<?>) GameOptions.class.getMethod(method).invoke(o);
+                  } catch (ReflectiveOperationException | ClassCastException ex) {
+                      throw new RuntimeException(ex);
+                  }
               }
 
               private static final Properties CFG = new Properties();
@@ -188,6 +202,7 @@ jobs:
               private static Map<String, Object> profile(String name) {
                   Map<String, Object> m = new LinkedHashMap<>();
                   m.put("preset", "FAST");
+                  m.put("idle", "MINIMIZED");
                   m.put("particles", "MINIMAL");
                   m.put("clouds", "OFF");
                   m.put("cloudDist", 2);
@@ -238,9 +253,58 @@ jobs:
                           m.put("scale", 0.5);
                           m.put("fps", 260);
                       }
+                      case "auto" -> {
+                          int l;
+                          try {
+                              l = Integer.parseInt(CFG.getProperty("auto.level", "2"));
+                          } catch (NumberFormatException e) {
+                              l = 2;
+                          }
+                          return levelProfile(l);
+                      }
                       default -> {
                           return null;
                       }
+                  }
+                  return m;
+              }
+
+              /** Уровни качества для автоподбора: 0 — красиво, 4 — максимум FPS. */
+              private static Map<String, Object> levelProfile(int lvl) {
+                  Map<String, Object> m = new LinkedHashMap<>();
+                  if (lvl >= 1) {
+                      m.put("preset", "FAST");
+                  }
+                  int[] view = {10, 8, 6, 4, 3};
+                  int[] sim = {8, 6, 5, 5, 5};
+                  String[] part = {"ALL", "DECREASED", "DECREASED", "MINIMAL", "MINIMAL"};
+                  double[] scale = {1.0, 0.75, 0.75, 0.5, 0.5};
+                  int[] mip = {2, 1, 1, 0, 0};
+                  int[] blend = {2, 1, 1, 0, 0};
+                  int l = Math.max(0, Math.min(4, lvl));
+                  m.put("view", view[l]);
+                  m.put("sim", sim[l]);
+                  m.put("particles", part[l]);
+                  m.put("clouds", l >= 2 ? "OFF" : "FAST");
+                  m.put("cloudDist", l >= 2 ? 2 : 4);
+                  m.put("shadows", l == 0);
+                  m.put("blend", blend[l]);
+                  m.put("scale", scale[l]);
+                  m.put("mip", mip[l]);
+                  m.put("ao", l == 0);
+                  m.put("vsync", false);
+                  m.put("idle", "MINIMIZED");
+                  m.put("fps", 260);
+                  if (l >= 2) {
+                      m.put("bob", false);
+                      m.put("leaves", false);
+                      m.put("transp", false);
+                      m.put("blur", 0);
+                      m.put("fovfx", 0.0);
+                      m.put("distort", 0.0);
+                      m.put("tilt", 0.0);
+                      m.put("autosave", false);
+                      m.put("lightning", true);
                   }
                   return m;
               }
@@ -299,7 +363,12 @@ jobs:
                       if (s == null) {
                           continue;
                       }
-                      SimpleOption opt = e.getValue().apply(o);
+                      SimpleOption opt;
+                      try {
+                          opt = e.getValue().apply(o);
+                      } catch (RuntimeException ex) {
+                          continue;
+                      }
                       Object cur = opt.getValue();
                       Object v;
                       if (cur instanceof Integer) {
@@ -316,19 +385,34 @@ jobs:
                   CFG.setProperty("orig.saved", "false");
               }
 
-              private static int applyProfile(MinecraftClient client, String name) {
+              private static int applyMap(MinecraftClient client, Map<String, Object> p) {
                   GameOptions o = client.options;
-                  Map<String, Object> p = profile(name);
                   if (o == null || p == null) {
                       return 0;
                   }
                   saveOriginals(o);
                   int ok = 0;
                   for (Map.Entry<String, Function<GameOptions, SimpleOption<?>>> e : OPTS.entrySet()) {
-                      if (p.containsKey(e.getKey()) && set(e.getValue().apply(o), p.get(e.getKey()))) {
-                          ok++;
+                      if (!p.containsKey(e.getKey())) {
+                          continue;
+                      }
+                      try {
+                          if (set(e.getValue().apply(o), p.get(e.getKey()))) {
+                              ok++;
+                          }
+                      } catch (RuntimeException ex) {
+                          // такой настройки нет в этой версии — пропускаем
                       }
                   }
+                  return ok;
+              }
+
+              private static int applyProfile(MinecraftClient client, String name) {
+                  Map<String, Object> p = profile(name);
+                  if (p == null) {
+                      return 0;
+                  }
+                  int ok = applyMap(client, p);
                   CFG.setProperty("profile", name);
                   save();
                   return ok;
@@ -403,15 +487,171 @@ jobs:
                           save();
                           say(client, "§cвыключено§f, прежние настройки возвращены.");
                       }
+                      case "auto" -> {
+                          int t = 60;
+                          if (a.length > 2) {
+                              try {
+                                  t = Integer.parseInt(a[2]);
+                              } catch (NumberFormatException e) {
+                                  t = 60;
+                              }
+                          }
+                          startTest(client, t);
+                      }
+                      case "stop" -> stopTest(client, true);
                       case "fps" -> {
                           fpsHud = !fpsHud;
                           save();
                           say(client, "счётчик FPS: " + (fpsHud ? "§aвкл" : "§cвыкл"));
                       }
                       default -> say(client, "профиль: §a" + CFG.getProperty("profile", "не выбран")
-                              + "§f. Команды: §e.boost redmi§f | §e.boost samsung§f | §e.boost exynos§f | §e.boost max§f | §e.boost off§f | §e.boost fps");
+                              + "§f. Команды: §e.boost redmi§f | §e.boost samsung§f | §e.boost exynos§f | §e.boost max§f | §e.boost auto§f | §e.boost off§f | §e.boost fps");
                   }
                   return true;
+              }
+
+
+              // ================= Автотест нагрузки =================
+
+              private enum T { IDLE, SPAWN, WAIT, APPLY, SETTLE, MEASURE }
+
+              private static final int ZOMBIES = 60;
+              private static final int ITEMS = 150;
+
+              private static T st = T.IDLE;
+              private static int tk = 0;
+              private static int lvl = 0;
+              private static int spawned = 0;
+              private static int targetFps = 60;
+              private static int pick = 4;
+              private static long frames = 0L;
+              private static long mStart = 0L;
+              private static long mFrames = 0L;
+              private static final double[] RES = new double[5];
+
+              private static void startTest(MinecraftClient client, int target) {
+                  if (st != T.IDLE) {
+                      say(client, "тест уже идёт. §e.boost stop§f — остановить.");
+                      return;
+                  }
+                  if (client.player == null || client.world == null || !client.isInSingleplayer()) {
+                      say(client, "§cтест работает только в одиночном мире§f. Создай мир (лучше плоский, режим творчества, §eчиты включены§f) и напиши §e.boost auto§f ещё раз.");
+                      return;
+                  }
+                  targetFps = Math.max(20, Math.min(240, target));
+                  st = T.SPAWN;
+                  tk = 0;
+                  spawned = 0;
+                  lvl = 0;
+                  say(client, "тест нагрузки: создаю " + ZOMBIES + " мобов и " + ITEMS + " предметов, потом замеряю FPS на 5 уровнях качества. Цель: §a" + targetFps + " FPS§f. Не двигайся ~1–2 минуты.");
+              }
+
+              private static void stopTest(MinecraftClient client, boolean announce) {
+                  if (client.player != null && client.player.networkHandler != null) {
+                      client.player.networkHandler.sendChatCommand("kill @e[tag=bb]");
+                  }
+                  st = T.IDLE;
+                  if (announce) {
+                      say(client, "тест остановлен.");
+                  }
+              }
+
+              private static void cmd(MinecraftClient client, String c) {
+                  client.player.networkHandler.sendChatCommand(c);
+              }
+
+              private static void spawnOne(MinecraftClient client, int i) {
+                  int n = ZOMBIES + ITEMS;
+                  double ang = (i % 60) * Math.PI * 2.0 / 60.0;
+                  int r = 4 + (i % 3) * 3;
+                  int dx = (int) Math.round(Math.cos(ang) * r);
+                  int dz = (int) Math.round(Math.sin(ang) * r);
+                  if (i < ZOMBIES) {
+                      cmd(client, "summon zombie ~" + dx + " ~ ~" + dz + " {NoAI:1b,Silent:1b,Invulnerable:1b,PersistenceRequired:1b,Tags:[\"bb\"]}");
+                  } else if (i < n) {
+                      cmd(client, "summon item ~" + dx + " ~1 ~" + dz + " {Item:{id:\"minecraft:cobblestone\",count:1},PickupDelay:32767s,Age:-32768s,Tags:[\"bb\"]}");
+                  }
+              }
+
+              private static void tickTest(MinecraftClient client) {
+                  if (st == T.IDLE) {
+                      return;
+                  }
+                  if (client.player == null || client.world == null || client.options == null) {
+                      st = T.IDLE;
+                      return;
+                  }
+                  switch (st) {
+                      case SPAWN -> {
+                          for (int k = 0; k < 6 && spawned < ZOMBIES + ITEMS; k++) {
+                              spawnOne(client, spawned++);
+                          }
+                          if (spawned >= ZOMBIES + ITEMS) {
+                              st = T.WAIT;
+                              tk = 0;
+                          }
+                      }
+                      case WAIT -> {
+                          if (++tk >= 80) {
+                              int z = 0;
+                              int it = 0;
+                              for (Entity e : client.world.getEntities()) {
+                                  if (e instanceof ZombieEntity) {
+                                      z++;
+                                  } else if (e instanceof ItemEntity) {
+                                      it++;
+                                  }
+                              }
+                              if (z < ZOMBIES / 3) {
+                                  say(client, "§cмобы не появились§f (зомби: " + z + "). Скорее всего в мире выключены читы. Создай мир заново с включёнными читами.");
+                                  stopTest(client, false);
+                                  return;
+                              }
+                              say(client, "нагрузка создана: зомби " + z + ", предметов " + it + ". Замеряю.");
+                              st = T.APPLY;
+                          }
+                      }
+                      case APPLY -> {
+                          applyMap(client, levelProfile(lvl));
+                          st = T.SETTLE;
+                          tk = 0;
+                      }
+                      case SETTLE -> {
+                          if (++tk >= 80) {
+                              mStart = System.nanoTime();
+                              mFrames = frames;
+                              st = T.MEASURE;
+                          }
+                      }
+                      case MEASURE -> {
+                          double sec = (System.nanoTime() - mStart) / 1.0e9;
+                          if (sec >= 5.0) {
+                              double fps = (frames - mFrames) / sec;
+                              RES[lvl] = fps;
+                              say(client, "уровень " + lvl + ": §e" + Math.round(fps) + " FPS");
+                              if (fps >= targetFps || lvl >= 4) {
+                                  pick = lvl;
+                                  finishTest(client);
+                              } else {
+                                  lvl++;
+                                  st = T.APPLY;
+                              }
+                          }
+                      }
+                      default -> {
+                      }
+                  }
+              }
+
+              private static void finishTest(MinecraftClient client) {
+                  cmd(client, "kill @e[tag=bb]");
+                  applyMap(client, levelProfile(pick));
+                  CFG.setProperty("profile", "auto");
+                  CFG.setProperty("auto.level", String.valueOf(pick));
+                  CFG.setProperty("applied", "auto");
+                  save();
+                  st = T.IDLE;
+                  say(client, "§aготово.§f Выбран уровень §a" + pick + "§f из 4 (0 — красиво, 4 — максимум FPS). Настройки сохранены и будут применяться при запуске. Повторить: §e.boost auto§f.");
               }
 
               // ================= Вход =================
@@ -420,11 +660,12 @@ jobs:
               public void onInitializeClient() {
                   load();
                   ClientLifecycleEvents.CLIENT_STARTED.register(client -> applyPending = true);
+                  ClientTickEvents.END_CLIENT_TICK.register(BoostMod::tickTest);
                   ClientSendMessageEvents.ALLOW_CHAT.register(message -> !command(message));
                   ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
                       if (!hinted && CFG.getProperty("profile", "").isEmpty()) {
                           hinted = true;
-                          say(client, "выбери телефон: §e.boost redmi§f (Redmi 15C) или §e.boost exynos§f (S23 FE на Exynos 2200). §e.boost max§f — всё в минимум.");
+                          say(client, "лучше всего: создай мир и напиши §e.boost auto§f (автоподбор под твой телефон). Или вручную: §e.boost redmi§f (Redmi 15C) или §e.boost exynos§f (S23 FE на Exynos 2200). §e.boost max§f — всё в минимум.");
                       }
                   });
                   HudRenderCallback.EVENT.register((ctx, counter) -> {
@@ -433,6 +674,7 @@ jobs:
                           applyPending = false;
                           startProfile(client);
                       }
+                      frames++;
                       long now = System.nanoTime();
                       if (lastFrame != 0L) {
                           double dt = (now - lastFrame) / 1.0e9;
@@ -442,6 +684,9 @@ jobs:
                           }
                       }
                       lastFrame = now;
+                      if (st != T.IDLE && client.textRenderer != null) {
+                          ctx.drawText(client.textRenderer, "BigaBoost тест: " + st + " L" + lvl + " FPS " + Math.round(ema), 4, 16, 0xFFFFFF55, true);
+                      }
                       if (fpsHud && client.textRenderer != null && !client.options.hudHidden) {
                           ctx.drawText(client.textRenderer, "FPS " + Math.round(ema), 4, 4, 0xFFFFFFFF, true);
                       }
@@ -453,29 +698,111 @@ jobs:
       - name: Build
         run: gradle build --no-daemon
 
-      - name: Download performance mods (Modrinth)
+      - name: Assemble modpack
         run: |
-          mkdir -p out/extra out/sodium-optional
-          cp build/libs/bigaboost-1.0.0.jar out/ || cp $(ls build/libs/*.jar | grep -v sources | head -1) out/
-          get() {
-            slug="$1"; dir="$2"
-            url=$(curl -fsSL -A "bigaboost-build/1.0" "https://api.modrinth.com/v2/project/$slug/version?game_versions=%5B%221.21.11%22%5D&loaders=%5B%22fabric%22%5D" | jq -r '[.[]|select(.version_type=="release" or .version_type=="beta")][0].files|(map(select(.primary))[0] // .[0]).url')
-            if [ -n "$url" ] && [ "$url" != "null" ]; then
-              curl -fsSL -A "bigaboost-build/1.0" -o "out/$dir/$(basename "$url")" "$url" && echo "OK $slug"
-            else
-              echo "::warning::$slug not found for 1.21.11"
-            fi
-          }
-          for s in lithium ferrite-core immediatelyfast entityculling modernfix; do get $s extra || true; done
-          get sodium sodium-optional || true
-          cat > out/README.txt <<'TXT'
-          bigaboost-*.jar  - main mod (commands .boost redmi / samsung / max / off / fps)
-          extra/           - Lithium, FerriteCore, ImmediatelyFast, EntityCulling, ModernFix (put into mods/)
-          sodium-optional/ - Sodium: may crash with some MojoLauncher renderers, try separately
-          TXT
+          mkdir -p out/mods tools
+          cat > tools/fetch.py <<'EOF'
+
+          import json, os, sys, urllib.parse, urllib.request
+
+          GV = '1.21.11'
+          UA = {'User-Agent': 'bigaboost-modpack-build/1.0 (github actions)'}
+          CORE = ['fabric-api', 'lithium', 'ferrite-core', 'modernfix', 'entityculling', 'immediatelyfast',
+                  'moreculling', 'memoryleakfix', 'badoptimizations', 'noisium', 'scalablelux', 'clumps',
+                  'cull-leaves', 'fastquit', 'krypton', 'c2me-fabric']
+          OPTIONAL = ['sodium', 'sodium-extra', 'reeses-sodium-options']
+
+          done = {}
+          bad = set()
+          report = []
+
+          def api(path):
+              req = urllib.request.Request('https://api.modrinth.com/v2' + path, headers=UA)
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  return json.load(r)
+
+          def newest(key):
+              q = urllib.parse.urlencode({'game_versions': json.dumps([GV]), 'loaders': json.dumps(['fabric'])})
+              vs = api('/project/%s/version?%s' % (key, q))
+              for t in ('release', 'beta', 'alpha'):
+                  c = [v for v in vs if v['version_type'] == t]
+                  if c:
+                      return c[0]
+              return None
+
+          def fetch(key, dest, why):
+              try:
+                  v = newest(key)
+              except Exception as e:
+                  report.append('MISSING  %s (%s)' % (key, e))
+                  print('::warning::%s: %s' % (key, e))
+                  return
+              if not v:
+                  report.append('MISSING  %s (нет версии для %s)' % (key, GV))
+                  print('::warning::%s not available for %s' % (key, GV))
+                  return
+              pid = v['project_id']
+              if pid in done:
+                  return
+              if pid in bad:
+                  report.append('SKIPPED  %s (конфликт с другим модом)' % key)
+                  return
+              inc = {d['project_id'] for d in v.get('dependencies', []) if d['dependency_type'] == 'incompatible' and d.get('project_id')}
+              if inc & set(done):
+                  report.append('SKIPPED  %s (конфликт с уже выбранным модом)' % key)
+                  print('::warning::%s conflicts with a selected mod, skipped' % key)
+                  return
+              f = ([x for x in v['files'] if x.get('primary')] or v['files'])[0]
+              os.makedirs(dest, exist_ok=True)
+              out = os.path.join(dest, f['filename'])
+              try:
+                  req = urllib.request.Request(f['url'], headers=UA)
+                  with urllib.request.urlopen(req, timeout=300) as r, open(out, 'wb') as w:
+                      w.write(r.read())
+              except Exception as e:
+                  report.append('FAILED   %s (%s)' % (key, e))
+                  print('::warning::download failed %s: %s' % (key, e))
+                  return
+              done[pid] = key
+              bad.update(inc)
+              report.append('OK       %-24s %s%s' % (key, f['filename'], ('  [%s]' % why) if why else ''))
+              for d in v.get('dependencies', []):
+                  if d['dependency_type'] == 'required' and d.get('project_id') and d['project_id'] not in done:
+                      fetch(d['project_id'], dest, 'нужен для ' + key)
+
+          for k in CORE:
+              fetch(k, 'out/mods', '')
+          for k in OPTIONAL:
+              fetch(k, 'out/optional-sodium', '')
+          with open('out/FOUND-MODS.txt', 'w', encoding='utf-8') as w:
+              w.write('\n'.join(report) + '\n')
+          print('\n'.join(report))
+          EOF
+          cat > out/README.txt <<'EOF'
+          BigaBoost modpack (Fabric 1.21.11)
+
+          КАК СТАВИТЬ (MojoLauncher):
+          1. Создай профиль Fabric 1.21.11 (Fabric Loader 0.18.x).
+          2. Скопируй ВСЕ файлы из папки mods в папку mods профиля.
+          3. Память профиля: Redmi 15C около 2 ГБ, Galaxy S23 FE (Exynos 2200) около 1,5-2 ГБ при ~2 ГБ свободных.
+          4. Запусти игру, создай мир (лучше плоский, режим творчества, ЧИТЫ ВКЛЮЧЕНЫ) и напиши в чате:  .boost auto
+             Мод создаст мобов и предметы, замерит FPS на 5 уровнях качества и сам выберет настройки под устройство.
+             Цель по FPS можно задать:  .boost auto 90
+
+          Другие команды: .boost redmi | samsung | exynos | max | off | fps | stop
+
+          optional-sodium: Sodium, Sodium Extra, Reese's Sodium Options. Самый большой прирост на ПК, но на телефонах
+          может не запуститься или упасть, зависит от рендерера MojoLauncher. Если игра с ними не стартует, не клади их в mods.
+          Положи их в mods только если основной набор уже работает, и убери при первом же вылете.
+
+          FOUND-MODS.txt: какие моды нашлись для 1.21.11, а какие нет (не все существуют под эту версию).
+          Если игра упала на старте, смотри в логе имя мода и просто удали его jar из mods.
+          EOF
+          python3 tools/fetch.py
+          cp $(ls build/libs/*.jar | grep -v sources | head -1) out/mods/
           ls -R out
 
       - uses: actions/upload-artifact@v4
         with:
-          name: bigaboost
+          name: bigaboost-modpack
           path: out/
